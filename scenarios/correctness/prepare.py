@@ -240,11 +240,59 @@ CASES: Dict[str, str] = {
     # A scan that ends early leaves its row groups in flight; the next scan filters after it.
     "hwp_limit": "SELECT count(*) AS n FROM (SELECT c_id FROM {e_filter} WHERE c_val < 500 LIMIT 5)",
     "hwp_after_limit": "SELECT c_id, c_val FROM {e_filter} WHERE c_val < 20",
-    # One build key of a hash join: an equality filter on the probe side.
+    # Bounds from a hash join: the build side filters a column that is not a key, so the optimizer
+    # cannot derive the keys. One build key: an equality filter on the probe side.
     "hwp_join_one_key_i32": """SELECT a.c_id, a.c_val FROM {e_filter} a
                                JOIN (SELECT c_id FROM {e_filter} WHERE c_big = 2777023331) b ON a.c_id = b.c_id""",
     "hwp_join_one_key_i64": """SELECT a.c_id, a.c_big FROM {e_filter} a
                                JOIN (SELECT c_big FROM {e_filter} WHERE c_id = 7777) b ON a.c_big = b.c_big""",
+    # Two keys (no prefix range or bloom filter): optional min/max on both, rows 4000 to 4200.
+    "hwp_join_minmax": """SELECT a.c_id, a.c_big FROM {e_filter} a
+                          JOIN (SELECT c_id, c_big FROM {e_filter} WHERE c_double BETWEEN 3000 AND 3150) b
+                          ON a.c_id = b.c_id AND a.c_big = b.c_big""",
+    # Keys from 100 up: the bounds keep 95 % of the first row group and every row of the others, so
+    # every row group stays on the CPU (edge_hwp).
+    "hwp_join_minmax_wide": """SELECT a.c_id, a.c_big FROM {e_filter} a
+                               JOIN (SELECT c_id, c_big FROM {e_filter} WHERE c_double >= 75) b
+                               ON a.c_id = b.c_id AND a.c_big = b.c_big""",
+    # A constant on a filter-only column, the optional bounds ride along.
+    "hwp_join_minmax_const": """SELECT a.c_id, a.c_big FROM {e_filter} a
+                                JOIN (SELECT c_id, c_big FROM {e_filter} WHERE c_double BETWEEN 3000 AND 3150) b
+                                ON a.c_id = b.c_id AND a.c_big = b.c_big WHERE a.c_val < 500""",
+    # A constant on a projected column that keeps fewer rows than the optional bounds (2 % against 5 % of
+    # row groups 1 and 2): it is compared in place of the bounds. With a constant that keeps half the
+    # rows the bounds of a key are compared and the constant runs on the CPU (edge_pick).
+    "hwp_join_required_wins": """SELECT a.c_id, a.c_val, a.c_big FROM {e_filter} a
+                                 JOIN (SELECT c_id, c_big FROM {e_filter} WHERE c_double BETWEEN 3000 AND 3150) b
+                                 ON a.c_id = b.c_id AND a.c_big = b.c_big WHERE a.c_val < 20""",
+    "hwp_join_bounds_win": """SELECT a.c_id, a.c_val, a.c_big FROM {e_filter} a
+                              JOIN (SELECT c_id, c_big FROM {e_filter} WHERE c_double BETWEEN 3000 AND 3150) b
+                              ON a.c_id = b.c_id AND a.c_big = b.c_big WHERE a.c_val < 500""",
+    # The bounds and a constant on the same key intersect.
+    "hwp_join_and_const": """SELECT a.c_id, a.c_big FROM {e_filter} a
+                             JOIN (SELECT c_id, c_big FROM {e_filter} WHERE c_double BETWEEN 3000 AND 3150) b
+                             ON a.c_id = b.c_id AND a.c_big = b.c_big WHERE a.c_id >= 4100""",
+    # A range join pushes a selectivity-optional bound (c_id <= 4200).
+    "hwp_join_ineq": """SELECT a.c_id, count(*) AS n FROM {e_filter} a
+                        JOIN (SELECT c_id FROM {e_filter} WHERE c_double BETWEEN 3000 AND 3150) b ON a.c_id < b.c_id
+                        GROUP BY a.c_id""",
+    # The bound of a range join on a key that the query only reads cast: with oasis_cast_pushdown the
+    # decoder narrows the key and the bound reads it through that cast (edge_hwp). INTEGER to SMALLINT,
+    # and BIGINT to INTEGER (c1 = 2 * i, the build side keeps the keys below 200). The unsigned casts
+    # have a lower bound above the signed range of the type: INTEGER to UTINYINT (keys from 180 on), and
+    # BIGINT to USMALLINT (c29 = 30 * i, the build side keeps the keys from 60000 on).
+    "hwp_join_cast_i16": """SELECT a.k, count(*) AS n FROM (SELECT c_id::SMALLINT AS k FROM {e_filter}) a
+                            JOIN (SELECT c_id::SMALLINT AS k FROM {e_filter} WHERE c_double BETWEEN 3000 AND 3150) b
+                            ON a.k < b.k GROUP BY a.k""",
+    "hwp_join_cast_i32": """SELECT a.k, count(*) AS n FROM (SELECT c1::INTEGER AS k FROM {e_wide}) a
+                            JOIN (SELECT c1::INTEGER AS k FROM {e_wide} WHERE c2 < 300) b
+                            ON a.k < b.k GROUP BY a.k""",
+    "hwp_join_cast_u8": """SELECT a.k, count(*) AS n FROM (SELECT c_gap::UTINYINT AS k FROM {e_filter}) a
+                           JOIN (SELECT c_gap::UTINYINT AS k FROM {e_filter} WHERE c_double BETWEEN 135 AND 139) b
+                           ON a.k > b.k GROUP BY a.k""",
+    "hwp_join_cast_u16": """SELECT a.k, count(*) AS n FROM (SELECT c29::USMALLINT AS k FROM {e_wide}) a
+                            JOIN (SELECT c29::USMALLINT AS k FROM {e_wide} WHERE c2 >= 6000) b
+                            ON a.k > b.k GROUP BY a.k""",
     # The emitted filter column the hardware compares (edge_pick): the one the chunk statistics expect to
     # pass the fewest rows, 10 % against 30 % in either order of the columns.
     "hwp_pick_range": "SELECT c_id, c_val, c_dec18 FROM {e_filter} WHERE c_val < 300 AND c_dec18 < 10000",
@@ -258,21 +306,34 @@ CASES: Dict[str, str] = {
 
 # The cases of edge_pick: per row group the emitted filter column the hardware compares and an emitted
 # filter column whose conjuncts stay on the CPU (FilterSpec "all"), from the FilterSpec messages of the
-# log.
+# log. None: either key of the join (c_id, c_big), whose bounds keep about the same share of the rows.
 PICK_CASES = {
     "hwp_pick_range": {0: ("c_dec18", "c_val")},
     "hwp_pick_range_first": {0: ("c_val", "c_dec18")},
+    "hwp_join_required_wins": {1: ("c_val", "c_id")},
+    "hwp_join_bounds_win": {1: (None, "c_val")},
 }
 PICK_MESSAGE = "message LIKE 'Row group {group}: column ''{column}'' Filter({spec}%'"
 
 # The cases of edge_hwp: name -> (case, settings, whether the hardware filters a row group, by the
 # FilterSpec messages of the log). The hardware pushdown off, with a chunk narrowed to INT32, with
 # deferred dictionary decoding, which a filtered row group does not use and another scan does, and on
-# columns of 8 and 16 bit values, also one that a cast pushed into the scan narrowed.
+# columns of 8 and 16 bit values, also one that a cast pushed into the scan narrowed. The min/max
+# bounds of a hash join: taken, left to the CPU without oasis_hw_pushdown_join_bounds, and left to
+# the CPU in every row group when the chunk statistics expect them to keep more rows than DuckDB's
+# threshold; the bound of a join on a key that a cast pushed into the scan narrowed is the only filter
+# of its scan.
 HWP_VARIANTS = {
     "off_mixed": ("hwp_mixed", {"oasis_hw_pushdown": "false"}, False),
     "off_all_fail": ("hwp_count_all_fail", {"oasis_hw_pushdown": "false"}, False),
     "off_join": ("hwp_join_one_key_i64", {"oasis_hw_pushdown": "false"}, False),
+    "join_bounds": ("hwp_join_minmax", {}, True),
+    "join_bounds_off": ("hwp_join_minmax", {"oasis_hw_pushdown_join_bounds": "false"}, False),
+    "join_bounds_wide": ("hwp_join_minmax_wide", {}, False),
+    "cast_join_i16": ("hwp_join_cast_i16", {"oasis_cast_pushdown": "true"}, True),
+    "cast_join_i32": ("hwp_join_cast_i32", {"oasis_cast_pushdown": "true"}, True),
+    "cast_join_u8": ("hwp_join_cast_u8", {"oasis_cast_pushdown": "true"}, True),
+    "cast_join_u16": ("hwp_join_cast_u16", {"oasis_cast_pushdown": "true"}, True),
     "narrow_lo": ("hwp_one_sided_lo", {"oasis_narrow_transfer": "true"}, True),
     "narrow_decimal": ("hwp_decimal", {"oasis_narrow_transfer": "true"}, True),
     "defer_mixed": ("hwp_mixed", {"oasis_defer_dict_decoding": "true"}, True),
@@ -375,6 +436,8 @@ def pick_sql(cases: Dict[str, str], files: List[str]) -> Tuple[str, List[str]]:
         true_keys.append(f"same_{name}")
         for group, (compared, cpu) in PICK_CASES[name].items():
             for kind, column, spec in (("compared", compared, "["), ("cpu", cpu, "all")):
+                if column is None:
+                    continue
                 key = f"{kind}_{name}_g{group}"
                 condition = PICK_MESSAGE.format(group=group, column=column, spec=spec)
                 lines.append(f"SELECT count(*) > 0 AS {key} FROM duckdb_logs WHERE {condition};\n")
