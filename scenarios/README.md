@@ -55,6 +55,8 @@ The checks of every scenario: 60 175 rows, and the revenue through Oasis equals 
 |---|---|---|
 | `tpch_q01` to `tpch_q22` | one TPC-H query of `tpch_queries()`, scale factor 0.01, over `rdma://` | `diff_rows` = 0, `hw_used`, `done` |
 | `edge` | the edge cases of `CASES` (types, limits, layouts, encodings, filters) | `diff_<case>` = 0 for every case, `hw_used`, `done` |
+| `edge_pick` | the cases of `PICK_CASES` (two emitted filter columns), with the DEBUG log | `same_<case>`; per row group the hardware compares the emitted filter column the chunk statistics expect to pass the fewest rows (`compared_<case>_g<group>`) and leaves the other to the CPU (`cpu_<case>_g<group>`) |
+| `edge_hwp` | the cases of `HWP_VARIANTS`: the hardware pushdown off, with `oasis_narrow_transfer`, with `oasis_defer_dict_decoding`, on columns of 8 and 16 bit values, and on a TIMESTAMP column in microseconds and in milliseconds, with the DEBUG log | `same_<variant>`; the hardware filters a row group or not (`hw_<variant>`) |
 | `gap_<case>` | one input of `GAPS` that the decoder does not support yet (NULLs, BOOLEAN, V2 encodings, ZSTD, DECIMAL(38), empty file) | `zero_or_error`: correct or a clean error, never wrong rows; `done` |
 
 `hw_used` checks that the decoders saw input (`oasis_stream_profile()`), so a scan that ran only on the CPU fails. `done` is the last statement, so a crashed shell fails. Each gap is its own scenario, so a case that hangs or crashes the shell does not hide the others. When a gap is fixed, move its case from `GAPS` to `CASES`.

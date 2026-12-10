@@ -9,6 +9,8 @@ read_parquet (DuckDB's own reader) and counts the rows that differ in either dir
 
 - tpch_q01 .. tpch_q22: the TPC-H queries of tpch_queries() at --sf over rdma://.
 - edge: the edge cases of CASES over rdma://. Every case must give 0 differing rows.
+- edge_pick: the cases of PICK_CASES, with the emitted filter column the hardware compares.
+- edge_hwp: the cases of HWP_VARIANTS, the hardware pushdown under other settings.
 - gap_<case>: one scenario per input of GAPS, which the decoder does not support yet. The case
   must give 0 differing rows or fail with an error, never wrong rows. One scenario each, so a
   case that hangs or crashes the shell does not hide the others.
@@ -98,6 +100,21 @@ DUCKDB_FILES: Dict[str, Tuple[str, str]] = {
         FROM range({MANY_RG_ROWS}) r(i)""", f", ROW_GROUP_SIZE {RG}"),
     "e_uncompressed": ("SELECT c_id, c_int, c_bigint, c_float, c_double, c_date, c_dec18 FROM e_types",
                        ", COMPRESSION uncompressed"),
+    # Hardware pushdown: the types the FilterStage compares next to ones it only passes along, many
+    # row groups. c_gap has only 0 and 199 in the odd row groups, so a range inside fails every row
+    # of the group without the zone map pruning it.
+    "e_filter": (f"""
+        SELECT i::INTEGER AS c_id, (i * 31 % 1000)::INTEGER AS c_val,
+               (CASE WHEN (i // {RG}) % 2 = 1 THEN (i % 2) * 199 ELSE i % 200 END)::INTEGER AS c_gap,
+               (i::BIGINT * 1000003 - 5000000000)::BIGINT AS c_big,
+               DATE '2000-01-01' + (i % 3650)::INTEGER AS c_date,
+               ((i * 13 % 100000) / 100)::DECIMAL(9, 2) AS c_dec9,
+               ((i::BIGINT * 7919 % 10000000) / 100)::DECIMAL(18, 2) AS c_dec18,
+               (i * 0.75)::DOUBLE AS c_double, (i % 300)::SMALLINT AS c_small
+        FROM range({MANY_RG_ROWS}) r(i)""", f", ROW_GROUP_SIZE {RG}"),
+    # One row group with more rows than the selection bitmap of the FilterStage holds (2**17).
+    "e_big_rg": ("SELECT i::INTEGER AS c_id, (i * 31 % 1000)::INTEGER AS c_val FROM range(200000) r(i)",
+                 ", ROW_GROUP_SIZE 200000"),
     # Known gaps.
     "g_nulls": ("""
         SELECT i::INTEGER AS c_id,
@@ -144,6 +161,11 @@ def write_pyarrow_files(data: Path) -> None:
                    "c_i64": pa.array([i % 13 * 10**12 for i in range(5000)], pa.int64()),
                    "c_f64": pa.array([i % 17 * 0.5 for i in range(5000)], pa.float64())})
     pq.write_table(lc, data / "e_pa_dict.parquet", use_dictionary=True, version="1.0", compression="snappy")
+    # The same instants in microseconds and in milliseconds. DuckDB reads both as TIMESTAMP.
+    ts = pa.table({"c_id": pa.array(range(3000), pa.int32()),
+                   "c_us": pa.array([i * 1000 for i in range(3000)], pa.timestamp("us")),
+                   "c_ms": pa.array(range(3000), pa.timestamp("ms"))})
+    pq.write_table(ts, data / "e_pa_ts.parquet", use_dictionary=False, compression="snappy")
     # Gap: data page header V2.
     pq.write_table(table(5000), data / "g_pa_v2page.parquet", use_dictionary=False,
                    compression="snappy", data_page_version="2.0")
@@ -186,7 +208,84 @@ CASES: Dict[str, str] = {
     "pa_pages": "SELECT * FROM {e_pa_pages}",
     "pa_pages_filter": "SELECT c_i32, c_f64 FROM {e_pa_pages} WHERE c_i32 BETWEEN 9990 AND 10010",
     "pa_dict": "SELECT * FROM {e_pa_dict}",
+    # Hardware pushdown (oasis_hw_pushdown): the FilterStage drops the failing rows of the row group.
+    "hwp_all_fail_group": "SELECT c_id, c_gap FROM {e_filter} WHERE c_gap BETWEEN 50 AND 150",
+    "hwp_filter_only": "SELECT c_id FROM {e_filter} WHERE c_val < 10",
+    "hwp_count": "SELECT count(*) AS n FROM {e_filter} WHERE c_val < 10",
+    "hwp_count_all_fail": "SELECT count(*) AS n FROM {e_filter} WHERE c_gap BETWEEN 50 AND 150",
+    "hwp_two_on_one": "SELECT c_id, c_val FROM {e_filter} WHERE c_val >= 100 AND c_val < 110",
+    "hwp_neq": "SELECT c_id FROM {e_filter} WHERE c_val <> 500",
+    "hwp_neq_and": "SELECT c_id FROM {e_filter} WHERE c_val <> 500 AND c_val > 100",
+    "hwp_one_sided": "SELECT c_id, c_big FROM {e_filter} WHERE c_big > 0",
+    "hwp_one_sided_lo": "SELECT c_id, c_big FROM {e_filter} WHERE c_big <= -4000000000",
+    "hwp_date": "SELECT c_id, c_date FROM {e_filter} WHERE c_date >= DATE '2005-01-01' AND c_date < DATE '2005-02-01'",
+    "hwp_decimal": "SELECT c_id, c_dec18 FROM {e_filter} WHERE c_dec9 BETWEEN 10.00 AND 20.50 AND c_dec18 < 5000",
+    "hwp_mixed": "SELECT c_id, c_big, c_val FROM {e_filter} WHERE c_val < 500 AND c_big > 1000000000",
+    "hwp_eq_first": f"SELECT c_id FROM {{e_filter}} WHERE c_id = {RG}",
+    "hwp_eq_last": f"SELECT c_id FROM {{e_filter}} WHERE c_id = {MANY_RG_ROWS - 1}",
+    "hwp_double_proj": "SELECT c_id, c_double FROM {e_filter} WHERE c_val < 10",
+    "hwp_small_proj": "SELECT c_id, c_small FROM {e_filter} WHERE c_val < 10",
+    "hwp_big_rg": "SELECT c_id FROM {e_big_rg} WHERE c_val < 5",
+    # Columns of 8 and 16 bit values: 32 bit lanes in the FilterStage, which narrows them at its exit.
+    "hwp_tiny_proj": "SELECT c_id, c_tinyint, c_smallint FROM {e_types} WHERE c_int < -39000000",
+    "hwp_small_compare": "SELECT c_id, c_smallint FROM {e_types} WHERE c_smallint BETWEEN -32700 AND -32000",
+    "hwp_tiny_filter_only": "SELECT c_id FROM {e_types} WHERE c_tinyint <> 5",
+    # With oasis_cast_pushdown the decoder emits c_gap as bytes (edge_hwp).
+    "hwp_cast_proj": "SELECT c_id, c_gap::UTINYINT AS c_gap8 FROM {e_filter} WHERE c_val < 10",
+    # Constants outside the INTEGER range of the column, and the temporal types.
+    "hwp_below_i32": "SELECT c_id FROM {e_filter} WHERE c_val < -2147483648",
+    "hwp_above_i32": "SELECT c_id FROM {e_filter} WHERE c_val > 2147483647",
+    "hwp_ts": "SELECT c_id, c_ts FROM {e_types} WHERE c_ts >= TIMESTAMP '1970-01-01 00:00:00'",
+    "hwp_time": "SELECT c_id, c_time FROM {e_types} WHERE c_time < TIME '06:00:00'",
+    # A scan that ends early leaves its row groups in flight; the next scan filters after it.
+    "hwp_limit": "SELECT count(*) AS n FROM (SELECT c_id FROM {e_filter} WHERE c_val < 500 LIMIT 5)",
+    "hwp_after_limit": "SELECT c_id, c_val FROM {e_filter} WHERE c_val < 20",
+    # One build key of a hash join: an equality filter on the probe side.
+    "hwp_join_one_key_i32": """SELECT a.c_id, a.c_val FROM {e_filter} a
+                               JOIN (SELECT c_id FROM {e_filter} WHERE c_big = 2777023331) b ON a.c_id = b.c_id""",
+    "hwp_join_one_key_i64": """SELECT a.c_id, a.c_big FROM {e_filter} a
+                               JOIN (SELECT c_big FROM {e_filter} WHERE c_id = 7777) b ON a.c_big = b.c_big""",
+    # The emitted filter column the hardware compares (edge_pick): the one the chunk statistics expect to
+    # pass the fewest rows, 10 % against 30 % in either order of the columns.
+    "hwp_pick_range": "SELECT c_id, c_val, c_dec18 FROM {e_filter} WHERE c_val < 300 AND c_dec18 < 10000",
+    "hwp_pick_range_first": "SELECT c_id, c_val, c_dec18 FROM {e_filter} WHERE c_val < 100 AND c_dec18 < 30000",
+    # A column stored in milliseconds keeps its filter on the CPU (edge_hwp). read_oasis returns such
+    # a column as it is stored, so the case takes a filter that passes every row in either unit, with
+    # a constant inside the statistics.
+    "hwp_ts_us": "SELECT c_id FROM {e_pa_ts} WHERE c_us < TIMESTAMP '1970-01-01 00:00:01'",
+    "hwp_ts_ms": "SELECT c_id FROM {e_pa_ts} WHERE c_ms <> TIMESTAMP '1970-01-01 00:00:02.5005'",
 }
+
+# The cases of edge_pick: per row group the emitted filter column the hardware compares and an emitted
+# filter column whose conjuncts stay on the CPU (FilterSpec "all"), from the FilterSpec messages of the
+# log.
+PICK_CASES = {
+    "hwp_pick_range": {0: ("c_dec18", "c_val")},
+    "hwp_pick_range_first": {0: ("c_val", "c_dec18")},
+}
+PICK_MESSAGE = "message LIKE 'Row group {group}: column ''{column}'' Filter({spec}%'"
+
+# The cases of edge_hwp: name -> (case, settings, whether the hardware filters a row group, by the
+# FilterSpec messages of the log). The hardware pushdown off, with a chunk narrowed to INT32, with
+# deferred dictionary decoding, which a filtered row group does not use and another scan does, and on
+# columns of 8 and 16 bit values, also one that a cast pushed into the scan narrowed.
+HWP_VARIANTS = {
+    "off_mixed": ("hwp_mixed", {"oasis_hw_pushdown": "false"}, False),
+    "off_all_fail": ("hwp_count_all_fail", {"oasis_hw_pushdown": "false"}, False),
+    "off_join": ("hwp_join_one_key_i64", {"oasis_hw_pushdown": "false"}, False),
+    "narrow_lo": ("hwp_one_sided_lo", {"oasis_narrow_transfer": "true"}, True),
+    "narrow_decimal": ("hwp_decimal", {"oasis_narrow_transfer": "true"}, True),
+    "defer_mixed": ("hwp_mixed", {"oasis_defer_dict_decoding": "true"}, True),
+    "defer_lowcard": ("lowcard", {"oasis_defer_dict_decoding": "true"}, False),
+    "small_proj": ("hwp_small_proj", {}, True),
+    "tiny_proj": ("hwp_tiny_proj", {}, True),
+    "small_compare": ("hwp_small_compare", {}, True),
+    "tiny_filter_only": ("hwp_tiny_filter_only", {}, True),
+    "cast_proj": ("hwp_cast_proj", {"oasis_cast_pushdown": "true"}, True),
+    "ts_us": ("hwp_ts_us", {}, True),
+    "ts_ms": ("hwp_ts_ms", {}, False),
+}
+HWP_MESSAGE = "message LIKE 'Row group %: column%Filter(%'"
 
 # Known gaps (extension/test/README.md, "Known gaps", and the codecs and encodings ParCore lacks).
 GAPS: Dict[str, str] = {
@@ -253,6 +352,52 @@ def cases_sql(cases: Dict[str, str], files: List[str]) -> str:
     return "".join(lines) + FOOTER
 
 
+def log_cases_start(cases: Dict[str, str], files: List[str]) -> Tuple[Dict[str, str], List[str]]:
+    """The start of a scenario that checks DuckDB's log per case: the log in memory at DEBUG and the
+    <case>_sw table of every case. Returns the sources of the hardware side and the lines so far."""
+    hw = {f: hw_source(f) for f in files}
+    sw = {f: sw_source(f) for f in files}
+    lines = [HEADER, "SET enable_logging = true;\nSET logging_level = 'DEBUG';\nSET logging_storage = 'memory';\n"]
+    for name, query in cases.items():
+        lines.append(f"CREATE TEMP TABLE {name}_sw AS {query.format_map(sw)};\n")
+    return hw, lines
+
+
+def pick_sql(cases: Dict[str, str], files: List[str]) -> Tuple[str, List[str]]:
+    """The cases of PICK_CASES, each with the log checks of the columns it compares, and the names of the
+    result columns that must be true."""
+    hw, lines = log_cases_start(cases, files)
+    true_keys = []
+    for name, query in cases.items():
+        lines.append("CALL truncate_duckdb_logs();\n")
+        lines.append(f"CREATE TEMP TABLE {name}_hw AS {query.format_map(hw)};\n")
+        lines.append(f"SELECT {diff_sql(name + '_hw', name + '_sw')} = 0 AS same_{name};\n")
+        true_keys.append(f"same_{name}")
+        for group, (compared, cpu) in PICK_CASES[name].items():
+            for kind, column, spec in (("compared", compared, "["), ("cpu", cpu, "all")):
+                key = f"{kind}_{name}_g{group}"
+                condition = PICK_MESSAGE.format(group=group, column=column, spec=spec)
+                lines.append(f"SELECT count(*) > 0 AS {key} FROM duckdb_logs WHERE {condition};\n")
+                true_keys.append(key)
+    return "".join(lines) + FOOTER, true_keys
+
+
+def hwp_sql(cases: Dict[str, str], files: List[str]) -> Tuple[str, List[str]]:
+    """The variants of HWP_VARIANTS, each under its settings with the log check of the hardware pushdown,
+    and the names of the result columns that must be true."""
+    hw, lines = log_cases_start(cases, files)
+    true_keys = []
+    for name, (case, settings, filtered) in HWP_VARIANTS.items():
+        lines.append("CALL truncate_duckdb_logs();\n")
+        lines.extend(f"SET {setting} = {value};\n" for setting, value in settings.items())
+        lines.append(f"CREATE TEMP TABLE {name}_hw AS {cases[case].format_map(hw)};\n")
+        lines.extend(f"RESET {setting};\n" for setting in settings)
+        lines.append(f"SELECT {diff_sql(name + '_hw', case + '_sw')} = 0 AS same_{name};\n")
+        lines.append(f"SELECT count(*) {'>' if filtered else '='} 0 AS hw_{name} FROM duckdb_logs WHERE {HWP_MESSAGE};\n")
+        true_keys += [f"same_{name}", f"hw_{name}"]
+    return "".join(lines) + FOOTER, true_keys
+
+
 def write_scenario(out: Path, name: str, sql: str, files: List[str], checks: List[dict],
                    allow_errors: bool = False) -> str:
     (out / f"{name}.sql").write_text(sql)
@@ -306,6 +451,17 @@ def main() -> int:
     efiles = files_of(" ".join(CASES.values()))
     names.append(write_scenario(out, "edge", cases_sql(CASES, efiles), efiles,
                                 [{"expect": {f"diff_{c}": 0 for c in CASES}}, done]))
+
+    # The scenarios with log checks per case
+    for name, case_names, log_cases_sql in (
+            # The emitted filter column the hardware compares
+            ("edge_pick", PICK_CASES, pick_sql),
+            # The hardware pushdown under other settings
+            ("edge_hwp", sorted({case for case, _, _ in HWP_VARIANTS.values()}), hwp_sql)):
+        cases = {c: CASES[c] for c in case_names}
+        files = files_of(" ".join(cases.values()))
+        sql, true_keys = log_cases_sql(cases, files)
+        names.append(write_scenario(out, name, sql, files, [{"expect": {k: True for k in true_keys}}, done]))
 
     # One per gap
     for case, query in GAPS.items():
